@@ -27,6 +27,7 @@ import torch.nn as nn
 
 from magi_compiler.magi_backend.magi_backend import _device_is_cpu
 from magi_compiler.magi_backend.magi_backend import fix_graph_device_placement as _fix
+from magi_compiler.platforms import current_platform
 
 
 def _build_graph_with_to_cpu():
@@ -97,7 +98,7 @@ class TestFixToCpuInGraph:
         gm = _build_graph_with_to_cpu()
         _fix(gm)
         out = _run_with_fake_tensors(gm)
-        assert str(out.device).startswith("cuda")
+        assert str(out.device).startswith(current_platform.device_type)
 
     def test_no_residual_to_cpu(self):
         gm = _build_graph_with_to_cpu()

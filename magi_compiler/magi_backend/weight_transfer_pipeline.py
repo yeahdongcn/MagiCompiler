@@ -48,6 +48,7 @@ from magi_compiler.passes.weight_offload import (
     get_global_host_weight_store,
     insert_h2d_loads,
 )
+from magi_compiler.platforms import current_platform
 from magi_compiler.profiling import ProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.device import has_active_nvlink
@@ -169,13 +170,13 @@ def build_transfer_overlap_passes(
 
 
 def _resolve_link_sharing(transfer_link_sharing: str) -> LinkSharing:
-    """Resolve ``transfer_link_sharing``; 'auto' asks NVML whether this GPU has NVLink."""
+    """Resolve ``transfer_link_sharing``; 'auto' queries whether this GPU has an active high-speed link."""
     if transfer_link_sharing != "auto":
         return LinkSharing(transfer_link_sharing)
-    device = torch.cuda.current_device()
+    device = current_platform.current_device()
     nvlink_active = has_active_nvlink(device)
     if nvlink_active is None:
-        magi_logger.info("transfer link sharing: NVML cannot tell whether GPU %d has NVLink; leaving it off", device)
+        magi_logger.info("transfer link sharing: cannot tell whether GPU %d has NVLink/MTLink; leaving it off", device)
         return LinkSharing.OFF
     return LinkSharing.NVLINK if nvlink_active else LinkSharing.PCIE
 
@@ -185,6 +186,9 @@ def _validate_weight_transfer_config(
 ) -> None:
     if fsdp_config.enable_fsdp:
         assert cudagraph_mode == CudaGraphMode.NONE, "fsdp_config.enable_fsdp requires cudagraph_mode=NONE"
+        assert (
+            fsdp_config.transport != "copy_engine" or current_platform.supports_symm_mem
+        ), "fsdp_config.transport='copy_engine' requires symmetric memory support on this platform; use 'nccl'"
     if offload_config.graph_weight_offload:
         assert (
             not offload_config.model_cpu_offload

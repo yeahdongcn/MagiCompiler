@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import torch
 
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
+from magi_compiler.platforms import current_platform
 from magi_compiler.utils import magi_logger, nvtx
 
 
@@ -558,7 +559,12 @@ class CudaGraphMgr:
             graph = torch.cuda.CUDAGraph()
             _static_input_obj = ArgsUtils.replace_sliced_with_static(input_obj, static_input_tensors)
             s = None
-            with torch.cuda.graph(graph, pool=self.graph_mem_pool, stream=s), torch.no_grad():
+            with (
+                torch.cuda.graph(
+                    graph, pool=self.graph_mem_pool, stream=s, capture_error_mode=current_platform.graph_capture_error_mode
+                ),
+                torch.no_grad(),
+            ):
                 _sliced_output_obj = func(*_static_input_obj["args"], **_static_input_obj["kwargs"])
                 _static_output_obj = ArgsUtils.replace_sliced_with_static(_sliced_output_obj, static_output_tensors)
         except Exception as e:

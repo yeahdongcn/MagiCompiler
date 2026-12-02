@@ -38,6 +38,7 @@ from magi_compiler.passes.fsdp_overlap import (
     rewrite_weight_ag_to_copy_engine,
 )
 from magi_compiler.passes.snode_cost import SnodeCostProfile, SnodeCostTable
+from magi_compiler.passes.snode_utils import schedule_waits_after_collectives
 from magi_compiler.passes.transfer_overlap import LinkSharing, rank_sync
 from magi_compiler.passes.weight_offload import (
     FsdpShardSource,
@@ -129,7 +130,7 @@ def build_transfer_overlap_passes(
     passes: list = [SnodeCostProfile(costs, estimator)]
 
     if fsdp_config.enable_fsdp:
-        if fsdp_config.bucket_mode == "auto":
+        if fsdp_config.bucket_mode == "auto" and current_platform.supports_coalesced_all_gather:
             # Ahead of the FSDP reorder, which places the merged gathers;
             # bucketing needs profiled costs and prices the nodes it creates.
             passes.append(
@@ -275,6 +276,8 @@ class WeightTransferPipeline:
             loads_inserted=h2d_loads_inserted,
             default_passes=default_passes,
         )
+        if passes is None and not current_platform.supports_concurrent_collectives:
+            passes = list(default_passes) if default_passes is not None else [schedule_waits_after_collectives]
         if self._offload_config.graph_weight_offload:
             # The compilation interpreter runs next and must not read storage-free weights.
             _restore_weights_without_h2d_load(example_inputs)

@@ -18,12 +18,38 @@ from __future__ import annotations
 
 import functools
 import importlib
+import os
 
 import torch
 
 from .interface import DeviceCapability, Platform, PlatformEnum, read_pci_numa_node
 
 _SUPPLEMENTS_APPLIED = False
+
+
+def _musa_env_flag(env_name: str, default: bool) -> bool:
+    """Parse a boolean environment override without importing downstream MagiCompiler modules."""
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on", "enabled"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off", "disabled"}:
+        return False
+    return default
+
+
+def _configure_musa_inductor_defaults(autotune_pointwise: bool | None = None) -> bool:
+    """Configure process-wide Inductor defaults on MUSA before any cache hash is computed."""
+    enabled = _musa_env_flag("MAGI_MUSA_POINTWISE_AUTOTUNE", default=False) if autotune_pointwise is None else autotune_pointwise
+    try:
+        import torch._inductor.config as inductor_config
+
+        inductor_config.triton.autotune_pointwise = enabled
+    except Exception:
+        pass
+    return enabled
 
 
 def _translate_dist_backend(backend: str | None) -> str | None:
@@ -149,6 +175,7 @@ def _patch_device_mesh_for_musa() -> None:
 def _apply_musa_supplements() -> None:
     """Apply narrow, idempotent supplements for surfaces ``torchada`` does not yet cover."""
     global _SUPPLEMENTS_APPLIED
+    _configure_musa_inductor_defaults()
     if _SUPPLEMENTS_APPLIED:
         return
     _patch_cudart_for_musa()
@@ -207,6 +234,9 @@ class MusaPlatform(Platform):
     tensor_to_method_names = ("to", "orig_to")
 
     supports_symm_mem = False
+    supports_coalesced_all_gather = False
+    supports_concurrent_collectives = False
+    runtime_pointwise_autotune = False
 
     def __init__(self) -> None:
         try:
@@ -214,6 +244,9 @@ class MusaPlatform(Platform):
         except ImportError:
             pass
         importlib.import_module("torch_musa")
+        self.supports_coalesced_all_gather = _musa_env_flag("MAGI_MUSA_COALESCED_ALL_GATHER", default=False)
+        self.supports_concurrent_collectives = _musa_env_flag("MAGI_MUSA_CONCURRENT_COLLECTIVES", default=False)
+        self.runtime_pointwise_autotune = _configure_musa_inductor_defaults()
         _apply_musa_supplements()
 
     def is_available(self) -> bool:

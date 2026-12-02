@@ -27,6 +27,7 @@ import torch.fx as fx
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
+from magi_compiler.platforms import current_platform
 from magi_compiler.utils import compilation_counter, compute_hash, magi_logger
 
 from ._cache_data_cls import CacheEntry, CacheHandle
@@ -382,10 +383,14 @@ class InductorStandaloneAdaptor(CompilerInterface):
 
     @property
     def hash(self) -> str:
-        # summarize system state and pytorch state
+        # summarize system state, platform capabilities, and pytorch state
         from torch._inductor.codecache import CacheBase, torch_key
 
-        factors: list[Any] = [CacheBase.get_system(), torch_key()]
+        factors: list[Any] = [
+            current_platform.cache_config_factors(),
+            CacheBase.get_system(),
+            torch_key(),
+        ]
         return compute_hash(factors)
 
     def initialize_cache(self, cache_dir: Path):

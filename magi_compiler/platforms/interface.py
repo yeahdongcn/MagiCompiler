@@ -64,8 +64,21 @@ class Platform:
     # Method names Dynamo records on FX ``call_method`` nodes for ``Tensor.to``.
     tensor_to_method_names: tuple[str, ...] = ("to",)
 
-    # Capability flags for optional compiler passes and distributed transports.
+    # Capability flags for optional compiler passes, collective scheduling, and Inductor codegen.
     supports_symm_mem: bool = False
+    supports_coalesced_all_gather: bool = True
+    supports_concurrent_collectives: bool = True
+    runtime_pointwise_autotune: bool = True
+
+    def cache_config_factors(self) -> tuple[object, ...]:
+        """Return platform capability flags that affect compiled IR, scheduling, or Inductor codegen."""
+        return (
+            self.device_type,
+            self.supports_symm_mem,
+            self.supports_coalesced_all_gather,
+            self.supports_concurrent_collectives,
+            self.runtime_pointwise_autotune,
+        )
 
     def is_cuda(self) -> bool:
         return self._enum == PlatformEnum.CUDA

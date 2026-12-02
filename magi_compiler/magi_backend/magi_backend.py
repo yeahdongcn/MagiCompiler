@@ -40,7 +40,7 @@ from magi_compiler.passes.weight_offload import (
     classify_deferred_host_weight_sharing,
     materialize_deferred_host_weights,
 )
-from magi_compiler.platforms import current_platform
+from magi_compiler.platforms import current_platform, get_current_platform
 from magi_compiler.utils import compilation_counter, compute_code_hash, compute_graph_hash, compute_hash, magi_logger
 from magi_compiler.utils.visualize import save_fx_graph_visualization
 
@@ -631,6 +631,9 @@ class MagiBackend:
         traced_files: "OrderedSet",
         inductor_compile_config: dict[str, Any],
     ):
+        # Resolve the active platform upfront so platform-level Inductor defaults
+        # take effect before any config snapshot or cache hash is computed.
+        get_current_platform()
         self.compile_config = compile_config
         self.model_tag = model_tag
         self.traced_files = traced_files

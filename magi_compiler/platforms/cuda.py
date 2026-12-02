@@ -32,6 +32,9 @@ class CudaPlatform(Platform):
     device_name = "cuda"
     device_type = "cuda"
     supports_symm_mem = True
+    supports_coalesced_all_gather = True
+    supports_concurrent_collectives = True
+    runtime_pointwise_autotune = True
 
     def is_available(self) -> bool:
         return bool(torch.cuda.is_available())

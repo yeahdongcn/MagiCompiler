@@ -62,10 +62,12 @@ from magi_compiler.utils import OrderedSet
 def _restore_platform():
     original_platform = get_current_platform()
     original_autotune = inductor_config.triton.autotune_pointwise
+    original_threads = inductor_config.compile_threads
     try:
         yield
     finally:
         inductor_config.triton.autotune_pointwise = original_autotune
+        inductor_config.compile_threads = original_threads
         reset_current_platform(original_platform)
 
 

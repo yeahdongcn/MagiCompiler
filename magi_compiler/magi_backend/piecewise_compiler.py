@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import os
 import re
 import shutil
 import uuid

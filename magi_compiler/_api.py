@@ -33,6 +33,7 @@ from torch._dynamo.symbolic_convert import InliningInstructionTranslator, Tensor
 from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, triton_cache_dump_path
 from magi_compiler.cuda.cudart import pin_memory_in_place
 from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
+from magi_compiler.platforms import current_platform
 from magi_compiler.utils import compilation_counter, envs, magi_logger
 from magi_compiler.utils.compile_time_monitor import CompileMonitor
 from magi_compiler.utils.hash import as_flat_bytes, compute_tensor_fingerprint
@@ -639,10 +640,15 @@ def _stream_copy_and_replace(module: nn.Module, giant: torch.Tensor, param_list:
     By replacing before moving to the next param, only one param's worth
     of duplication exists at any moment (peak ≈ 1× instead of 2×).
     """
+    is_fp8 = giant.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    giant_u8 = giant.view(torch.uint8) if is_fp8 else None
     offset = 0
     for i, (name, tensor) in enumerate(param_list):
         numel = tensor.numel()
-        giant[offset : offset + numel].copy_(tensor.view(-1))
+        if giant_u8 is not None:
+            giant_u8[offset : offset + numel].copy_(tensor.reshape(-1).view(torch.uint8))
+        else:
+            giant[offset : offset + numel].copy_(tensor.reshape(-1))
         view = giant[offset : offset + numel].view(tensor.shape)
         if tensor.requires_grad:
             view.requires_grad_(True)
@@ -651,12 +657,18 @@ def _stream_copy_and_replace(module: nn.Module, giant: torch.Tensor, param_list:
         offset += numel
 
 
+def _map_shm_file(shm_path: str, total_numel: int, dtype: torch.dtype) -> torch.Tensor:
+    if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return torch.from_file(shm_path, shared=True, size=total_numel, dtype=torch.uint8, device="cpu").view(dtype)
+    return torch.from_file(shm_path, shared=True, size=total_numel, dtype=dtype, device="cpu")
+
+
 def _create_empty_shm(shm_path: str, total_numel: int, dtype: torch.dtype) -> torch.Tensor:
     """Create an empty mmap file and return the mapped tensor."""
     elem_size = torch.empty(0, dtype=dtype).element_size()
     with open(shm_path, "wb") as f:
         f.truncate(total_numel * elem_size)
-    return torch.from_file(shm_path, shared=True, size=total_numel, dtype=dtype, device="cpu")
+    return _map_shm_file(shm_path, total_numel, dtype)
 
 
 #: Free space a host's shared-memory directory must keep on top of the weights it shares.
@@ -777,7 +789,7 @@ def _materialize_shm_weights(
             _stream_copy_and_replace(module, giant, param_list)
         dist.barrier()
         if local_rank != 0 and param_list:
-            giant = torch.from_file(path, shared=True, size=total_numel, dtype=dtype, device="cpu")
+            giant = _map_shm_file(path, total_numel, dtype)
             start = time.perf_counter()
             with intra_op_threads(compare_threads):
                 for (name, tensor), view in zip(param_list, _split_flat_to_params(giant, param_list).values()):
@@ -818,16 +830,24 @@ def _patch_cpu_offload_apply(cls: type[nn.Module], conf: CompileConfig):
     _orig_apply = cls._apply
 
     def _cpu_apply(self, fn):
-        is_cuda_lambda = getattr(fn, "__qualname__", "") == "Module.cuda.<locals>.<lambda>"
-        id_cpu_lambda = getattr(fn, "__qualname__", "") == "Module.cpu.<locals>.<lambda>"
-        is_to_lambda = getattr(fn, "__qualname__", "") == "Module.to.<locals>.convert"
+        qualname = getattr(fn, "__qualname__", "")
+        is_cuda_lambda = qualname in (
+            "Module.cuda.<locals>.<lambda>",
+            "Module.musa.<locals>.<lambda>",
+        )
+        id_cpu_lambda = qualname == "Module.cpu.<locals>.<lambda>"
+        is_to_lambda = qualname == "Module.to.<locals>.convert"
 
-        # Detect .to("cuda:X") by probing the lambda on a small CPU tensor.
+        # Detect .to("<accel>:X") by probing the lambda on a small CPU tensor.
         # .to("cpu") also produces is_to_lambda=True but should not trigger offload.
         is_to_cuda = False
         if is_to_lambda and not getattr(self, "_magi_offloaded_once", False):
             try:
-                is_to_cuda = fn(torch.empty(0, device="cpu")).is_cuda
+                moved = fn(torch.empty(0, device="cpu"))
+                accel_type = current_platform.device_type
+                is_to_cuda = isinstance(moved, torch.Tensor) and (
+                    moved.is_cuda or (accel_type != "cpu" and moved.device.type == accel_type)
+                )
             except Exception:
                 pass
 
@@ -855,12 +875,17 @@ def _patch_cpu_offload_apply(cls: type[nn.Module], conf: CompileConfig):
             if t.device.type == "cpu":
                 dt = t.dtype
                 if dt not in _dtype_target_cache:
-                    probe = torch.empty(0, dtype=dt, device="cpu")
-                    _dtype_target_cache[dt] = fn(probe).dtype
+                    if dt in (torch.float8_e4m3fn, torch.float8_e5m2):
+                        _dtype_target_cache[dt] = dt
+                    else:
+                        probe = torch.empty(0, dtype=dt, device="cpu")
+                        _dtype_target_cache[dt] = fn(probe).dtype
                 target_dt = _dtype_target_cache[dt]
                 if target_dt == dt:
                     return t
                 return t.to(dtype=target_dt)
+            if t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                return t.view(torch.uint8).cpu().view(t.dtype)
             return fn(t).cpu()
 
         _orig_apply(self, _force_cpu)
@@ -910,6 +935,10 @@ def _patch_cpu_offload_apply(cls: type[nn.Module], conf: CompileConfig):
         else:
 
             def _pinner(t):
+                if t.device.type != "cpu" or t.is_pinned():
+                    return t
+                if t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                    return t.view(torch.uint8).pin_memory().view(t.dtype)
                 return t.pin_memory()
 
             _orig_apply(self, _pinner)

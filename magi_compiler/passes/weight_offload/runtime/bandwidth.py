@@ -40,7 +40,8 @@ H2D_PROBE_ITERATIONS = 20
 def _allocate_probe_buffers() -> tuple[torch.Tensor, torch.Tensor]:
     """Pinned source and device destination with the driver's mapping warmed."""
     host_source = torch.empty(H2D_PROBE_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True)
-    device_destination = torch.empty(H2D_PROBE_BYTES, dtype=torch.uint8, device="cuda")
+    target_device = current_platform.get_torch_device() if current_platform.device_type != "cpu" else "cuda"
+    device_destination = torch.empty(H2D_PROBE_BYTES, dtype=torch.uint8, device=target_device)
     for _ in range(2):
         device_destination.copy_(host_source, non_blocking=True)
     torch.cuda.current_stream().synchronize()

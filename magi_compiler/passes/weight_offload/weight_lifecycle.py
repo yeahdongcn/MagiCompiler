@@ -241,9 +241,11 @@ def _probe_move_device(fn) -> torch.device | None:
     moved = fn(probe)
     if not isinstance(moved, torch.Tensor) or moved.dtype != probe.dtype:
         return None
-    if moved.is_cuda:
+    accel_type = current_platform.device_type
+    if moved.is_cuda or (accel_type != "cpu" and moved.device.type == accel_type):
         return moved.device
-    moved_back = fn(torch.empty(0, device="cuda"))
+    probe_dev = current_platform.get_torch_device() if accel_type != "cpu" else "cuda"
+    moved_back = fn(torch.empty(0, device=probe_dev))
     return moved_back.device if moved_back.dtype == probe.dtype and moved_back.device.type == "cpu" else None
 
 
@@ -319,7 +321,11 @@ def _skip_managed_weights(fn):
 def _swap_in_storage_free_standin(param: nn.Parameter, like: torch.Tensor) -> torch.Tensor:
     """Give ``param`` a storage-free CUDA payload shaped like ``like``; return the tensor slots key on.
     Stand-in construction temporarily allocates one full shard."""
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = (
+        current_platform.get_torch_device()
+        if current_platform.device_type != "cpu"
+        else torch.device("cuda", torch.cuda.current_device())
+    )
     device_standin_buffer = torch.empty(like.shape, dtype=like.dtype, device=device)
     device_standin_buffer.untyped_storage().resize_(0)
     new_data = (

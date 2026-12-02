@@ -357,7 +357,13 @@ def _recursive_to_device(val, target_device: int | torch.device):
         items = [_recursive_to_device(v, target_device) for v in val]
         return type(val)(items) if any(n is not o for n, o in zip(items, val)) else val
     if hasattr(val, 'device') and str(val.device) == 'cpu':
-        new_val = val.to(target_device)
+        if isinstance(val, torch.Tensor) and not hasattr(val, 'fake_mode') and val.dtype in (
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+        ):
+            new_val = val.detach().view(torch.uint8).to(target_device).view(val.dtype)
+        else:
+            new_val = val.to(target_device)
         if isinstance(val, torch.nn.Parameter):
             new_val = torch.nn.Parameter(new_val, requires_grad=val.requires_grad)
         return new_val
@@ -443,10 +449,15 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
         fake_args = self._build_fake_args(args)
         if self.compile_config.offload_config.model_cpu_offload:
             fix_graph_device_placement(self.module)
+            target_device = current_platform.get_torch_device()
             placeholders = [node for node in self.module.graph.nodes if node.op == "placeholder"]
-            for i, (arg, node) in enumerate(zip(fake_args, placeholders, strict=True)):
-                if isinstance(arg, torch.Tensor) and not is_python_scalar_input(node):
-                    fake_args[i] = arg.cuda()
+            with self.fake_mode:
+                for i, (arg, node) in enumerate(zip(fake_args, placeholders, strict=True)):
+                    if isinstance(arg, torch.Tensor) and not is_python_scalar_input(node):
+                        if arg.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                            fake_args[i] = arg.view(torch.uint8).to(target_device).view(arg.dtype)
+                        else:
+                            fake_args[i] = arg.to(target_device)
 
         with self.fake_mode, enable_python_dispatcher():
             return super().run(*fake_args)

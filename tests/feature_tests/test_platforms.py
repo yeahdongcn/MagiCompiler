@@ -60,14 +60,21 @@ from magi_compiler.utils import OrderedSet
 
 @pytest.fixture(autouse=True)
 def _restore_platform():
+    import os
+
     original_platform = get_current_platform()
     original_autotune = inductor_config.triton.autotune_pointwise
     original_threads = inductor_config.compile_threads
+    original_env_threads = os.environ.get("TORCHINDUCTOR_COMPILE_THREADS")
     try:
         yield
     finally:
         inductor_config.triton.autotune_pointwise = original_autotune
         inductor_config.compile_threads = original_threads
+        if original_env_threads is None:
+            os.environ.pop("TORCHINDUCTOR_COMPILE_THREADS", None)
+        else:
+            os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = original_env_threads
         reset_current_platform(original_platform)
 
 

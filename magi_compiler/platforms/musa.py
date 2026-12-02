@@ -49,7 +49,10 @@ def _configure_musa_inductor_defaults(autotune_pointwise: bool | None = None) ->
         inductor_config.triton.autotune_pointwise = enabled
         # Inductor's default SubprocPool forks worker processes after MUSA context init,
         # raising RuntimeError("Cannot re-initialize MUSA in forked subprocess") on triton_musa.
+        # Set both TORCHINDUCTOR_COMPILE_THREADS and inductor_config.compile_threads so
+        # standalone_compile config resets also inherit single-process compilation.
         if not os.environ.get("TORCH_COMPILE_THREADS") and not os.environ.get("TORCHINDUCTOR_COMPILE_THREADS"):
+            os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
             inductor_config.compile_threads = 1
     except Exception:
         pass

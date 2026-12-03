@@ -12,18 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import AbstractContextManager
 from functools import wraps
 from typing import Any, Callable, TypeVar, cast
 
 import torch
+
+from magi_compiler.platforms import current_platform
 
 # fixed the mypy type check missing bug
 # when a func is wrapped
 # issue: https://stackoverflow.com/questions/65621789/mypy-untyped-decorator-makes-function-my-method-untyped
 F = TypeVar("F", bound=Callable[..., Any])
 
-# global var for torch.autograd.profiler.emit_nvtx
-_EMIT_NVTX_CTX: None | torch.autograd.profiler.emit_nvtx = None
+# global var for emit_nvtx context manager
+_EMIT_NVTX_CTX: None | AbstractContextManager = None
 
 
 @torch.library.custom_op("magi_compile::nvtx_range_push", mutates_args=())
@@ -106,10 +109,10 @@ def instrument_nvtx(func: F) -> F:
 
 
 def profile_start(event_name: str, record_shapes: bool = False):
-    torch.cuda.cudart().cudaProfilerStart()
+    current_platform.profiler_start()
     torch.cuda.nvtx.range_push(event_name)
     global _EMIT_NVTX_CTX
-    _EMIT_NVTX_CTX = torch.autograd.profiler.emit_nvtx(record_shapes=record_shapes)
+    _EMIT_NVTX_CTX = current_platform.emit_nvtx(record_shapes=record_shapes)
     _EMIT_NVTX_CTX.__enter__()
 
 
@@ -120,7 +123,7 @@ def profile_mark(event_name: str):
 
 def profile_end():
     torch.cuda.nvtx.range_pop()
-    torch.cuda.cudart().cudaProfilerStop()
+    current_platform.profiler_stop()
     global _EMIT_NVTX_CTX
     if _EMIT_NVTX_CTX is not None:
         _EMIT_NVTX_CTX.__exit__(None, None, None)

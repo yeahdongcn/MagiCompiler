@@ -38,6 +38,7 @@ from magi_compiler.passes.fsdp_overlap import (
     rewrite_weight_ag_to_copy_engine,
 )
 from magi_compiler.passes.snode_cost import SnodeCostProfile, SnodeCostTable
+from magi_compiler.passes.snode_utils import schedule_waits_after_collectives
 from magi_compiler.passes.transfer_overlap import LinkSharing, rank_sync
 from magi_compiler.passes.weight_offload import (
     FsdpShardSource,
@@ -48,6 +49,7 @@ from magi_compiler.passes.weight_offload import (
     get_global_host_weight_store,
     insert_h2d_loads,
 )
+from magi_compiler.platforms import current_platform
 from magi_compiler.profiling import ProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.device import has_active_nvlink
@@ -128,7 +130,7 @@ def build_transfer_overlap_passes(
     passes: list = [SnodeCostProfile(costs, estimator)]
 
     if fsdp_config.enable_fsdp:
-        if fsdp_config.bucket_mode == "auto":
+        if fsdp_config.bucket_mode == "auto" and current_platform.supports_coalesced_all_gather:
             # Ahead of the FSDP reorder, which places the merged gathers;
             # bucketing needs profiled costs and prices the nodes it creates.
             passes.append(
@@ -169,13 +171,13 @@ def build_transfer_overlap_passes(
 
 
 def _resolve_link_sharing(transfer_link_sharing: str) -> LinkSharing:
-    """Resolve ``transfer_link_sharing``; 'auto' asks NVML whether this GPU has NVLink."""
+    """Resolve ``transfer_link_sharing``; 'auto' queries whether this GPU has an active high-speed link."""
     if transfer_link_sharing != "auto":
         return LinkSharing(transfer_link_sharing)
-    device = torch.cuda.current_device()
+    device = current_platform.current_device()
     nvlink_active = has_active_nvlink(device)
     if nvlink_active is None:
-        magi_logger.info("transfer link sharing: NVML cannot tell whether GPU %d has NVLink; leaving it off", device)
+        magi_logger.info("transfer link sharing: cannot tell whether GPU %d has NVLink/MTLink; leaving it off", device)
         return LinkSharing.OFF
     return LinkSharing.NVLINK if nvlink_active else LinkSharing.PCIE
 
@@ -185,6 +187,9 @@ def _validate_weight_transfer_config(
 ) -> None:
     if fsdp_config.enable_fsdp:
         assert cudagraph_mode == CudaGraphMode.NONE, "fsdp_config.enable_fsdp requires cudagraph_mode=NONE"
+        assert (
+            fsdp_config.transport != "copy_engine" or current_platform.supports_symm_mem
+        ), "fsdp_config.transport='copy_engine' requires symmetric memory support on this platform; use 'nccl'"
     if offload_config.graph_weight_offload:
         assert (
             not offload_config.model_cpu_offload
@@ -271,6 +276,8 @@ class WeightTransferPipeline:
             loads_inserted=h2d_loads_inserted,
             default_passes=default_passes,
         )
+        if passes is None and not current_platform.supports_concurrent_collectives:
+            passes = list(default_passes) if default_passes is not None else [schedule_waits_after_collectives]
         if self._offload_config.graph_weight_offload:
             # The compilation interpreter runs next and must not read storage-free weights.
             _restore_weights_without_h2d_load(example_inputs)

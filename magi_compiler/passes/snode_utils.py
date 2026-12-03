@@ -141,3 +141,47 @@ def is_compute(snode: BaseSchedulerNode) -> bool:
 def is_multi_output(snode: BaseSchedulerNode) -> bool:
     """A custom op's result reaches its readers through one of these, not directly."""
     return isinstance(snode.node, ir.MultiOutput)
+
+
+def schedule_waits_after_collectives(snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
+    """Schedule each collective's wait node(s) immediately after the collective and its unpacks.
+
+    Prevents Inductor from keeping collectives across multiple communicators in flight
+    simultaneously on platforms where cross-communicator overlap is unsupported.
+    """
+    from torch._inductor.comms import _is_fake_dep
+
+    produced_by_graph = {buf for snode in snodes for buf in snode.get_buffer_names()}
+    waits = [snode for snode in snodes if contains_wait(snode)]
+    reordered: list[BaseSchedulerNode] = []
+    placed: set[BaseSchedulerNode] = set()
+    available_buffers: set[str] = set()
+
+    def _deps_ready(candidate: BaseSchedulerNode) -> bool:
+        return all(
+            _is_fake_dep(dep) or dep.name not in produced_by_graph or dep.name in available_buffers
+            for dep in candidate.read_writes.reads
+        )
+
+    def _place(node: BaseSchedulerNode) -> None:
+        placed.add(node)
+        reordered.append(node)
+        available_buffers.update(node.get_buffer_names())
+
+    for snode in snodes:
+        if snode in placed:
+            continue
+        _place(snode)
+        if not contains_collective(snode):
+            continue
+        collective_outputs = set(snode.get_buffer_names())
+        for candidate in snodes:
+            if candidate not in placed and is_multi_output(candidate):
+                if any(dep.name in collective_outputs for dep in candidate.read_writes.reads) and _deps_ready(candidate):
+                    _place(candidate)
+                    collective_outputs.update(candidate.get_buffer_names())
+        for wait_node in waits:
+            if wait_node not in placed:
+                if any(dep.name in collective_outputs for dep in wait_node.read_writes.reads) and _deps_ready(wait_node):
+                    _place(wait_node)
+    return reordered

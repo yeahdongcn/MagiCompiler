@@ -21,7 +21,20 @@ import torch
 from torch.fx import Node
 
 from magi_compiler.config import CompileConfig
+from magi_compiler.platforms import current_platform
 from magi_compiler.utils import magi_logger
+
+
+def move_offload_tensor_to_device(
+    tensor: torch.Tensor, *, non_blocking: bool, device: torch.device | str | None = None
+) -> torch.Tensor:
+    """Move an offloaded CPU tensor to the active accelerator, preserving FP8 bytes safely on MUSA."""
+    target = device if device is not None else current_platform.get_torch_device()
+    if tensor.device.type != "cpu":
+        return tensor
+    if tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return tensor.view(torch.uint8).to(target, non_blocking=non_blocking).view(tensor.dtype)
+    return tensor.to(target, non_blocking=non_blocking)
 
 
 @dataclass
@@ -200,10 +213,12 @@ class BaseScheduler(OffloadScheduler):
 
                 if is_next_iter:
                     if w_name in buffers:
-                        submod_0_next_iter_weights[w_node] = buffers[w_name].to("cuda", non_blocking=True)
+                        submod_0_next_iter_weights[w_node] = move_offload_tensor_to_device(
+                            buffers[w_name], non_blocking=True
+                        )
 
                 elif w_node in env and hasattr(env[w_node], 'device') and env[w_node].device.type == "cpu":
-                    env[w_node] = env[w_node].to("cuda", non_blocking=True)
+                    env[w_node] = move_offload_tensor_to_device(env[w_node], non_blocking=True)
 
 
 @SchedulerFactory.register("COST_EFFECTIVE")
@@ -460,8 +475,10 @@ class HeuristicScheduler(BaseScheduler):
                 w_node = self.name_node_map.get(w_name)
 
                 if w_node in env and hasattr(env[w_node], 'device') and env[w_node].device.type == "cpu":
-                    env[w_node] = env[w_node].to("cuda", non_blocking=True)
+                    env[w_node] = move_offload_tensor_to_device(env[w_node], non_blocking=True)
                 elif is_last_step and w_name in buffers:
-                    submod_0_next_iter_weights[w_node] = buffers[w_name].to("cuda", non_blocking=True)
+                    submod_0_next_iter_weights[w_node] = move_offload_tensor_to_device(
+                        buffers[w_name], non_blocking=True
+                    )
 
             self.submod_load_events[h2d_node.name].record(h2d_stream)

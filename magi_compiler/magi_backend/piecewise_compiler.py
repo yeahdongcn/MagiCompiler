@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import os
 import re
 import shutil
 import uuid
@@ -27,6 +28,7 @@ import torch.fx as fx
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
+from magi_compiler.platforms import current_platform
 from magi_compiler.utils import compilation_counter, compute_hash, magi_logger
 
 from ._cache_data_cls import CacheEntry, CacheHandle
@@ -382,10 +384,14 @@ class InductorStandaloneAdaptor(CompilerInterface):
 
     @property
     def hash(self) -> str:
-        # summarize system state and pytorch state
+        # summarize system state, platform capabilities, and pytorch state
         from torch._inductor.codecache import CacheBase, torch_key
 
-        factors: list[Any] = [CacheBase.get_system(), torch_key()]
+        factors: list[Any] = [
+            current_platform.cache_config_factors(),
+            CacheBase.get_system(),
+            torch_key(),
+        ]
         return compute_hash(factors)
 
     def initialize_cache(self, cache_dir: Path):
@@ -408,15 +414,23 @@ class InductorStandaloneAdaptor(CompilerInterface):
         # Graph partition only serves Inductor's own CUDA graphs, which MagiCompiler never enables; before PT 2.10 its
         # free-symbol walk is exponential in the depth of a chain of multi-output extern kernels (custom ops).
         current_config: dict[str, Any] = {"triton.autotune_at_compile_time": False, "graph_partition": False}
+        if current_platform.is_musa() and not os.environ.get("TORCH_COMPILE_THREADS"):
+            current_config["compile_threads"] = int(os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "1"))
         if inductor_compile_config is not None:
             current_config.update(inductor_compile_config)
-        if isinstance(runtime_shape, int):
-            current_config.update(
-                {
-                    "max_autotune": self.compile_config.enable_inductor_max_autotune,
-                    "coordinate_descent_tuning": self.compile_config.enable_inductor_coordinate_descent_tuning,
-                }
-            )
+        has_symbolic_inputs = any(
+            isinstance(x, torch.SymInt)
+            or (isinstance(x, torch.Tensor) and any(isinstance(s, torch.SymInt) for s in x.shape))
+            for x in example_inputs
+        )
+        if isinstance(runtime_shape, int) or not has_symbolic_inputs:
+            if isinstance(runtime_shape, int):
+                current_config.update(
+                    {
+                        "max_autotune": self.compile_config.enable_inductor_max_autotune,
+                        "coordinate_descent_tuning": self.compile_config.enable_inductor_coordinate_descent_tuning,
+                    }
+                )
             dynamic_shapes = "from_example_inputs"
         else:
             dynamic_shapes = "from_tracing_context"
@@ -434,7 +448,10 @@ class InductorStandaloneAdaptor(CompilerInterface):
         stride_ctx, captured_strides = _intercept_inductor_output_strides()
         index_dtype_ctx = (
             _require_32bit_indexing_for_every_shape()
-            if self.compile_config.pass_config.force_int64_indexing_for_dynamic_shapes
+            if (
+                self.compile_config.pass_config.force_int64_indexing_for_dynamic_shapes
+                and dynamic_shapes == "from_tracing_context"
+            )
             else contextlib.nullcontext()
         )
 

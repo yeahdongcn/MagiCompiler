@@ -34,6 +34,7 @@ import torch
 import torch.fx as fx
 
 from magi_compiler.passes.weight_offload import PlainParamSource, bind_host_slots_to_graph, insert_h2d_loads
+from magi_compiler.platforms import current_platform
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -1272,10 +1273,12 @@ def _registered_parameter(module: torch.nn.Module, name: str = "weight"):
     return module._parameters[name]
 
 
-def _install_host_first_hooks(instance, *, min_shard_mib=0.0):
+def _install_host_first_hooks(instance, *, min_shard_mib=0.0, keep_on_device_bytes=0):
     from magi_compiler.passes.weight_offload import install_host_first_hooks
 
-    install_host_first_hooks(instance=instance, min_weight_bytes=int(min_shard_mib * 1024 * 1024))
+    install_host_first_hooks(
+        instance=instance, min_weight_bytes=int(min_shard_mib * 1024 * 1024), keep_on_device_bytes=keep_on_device_bytes
+    )
     return instance
 
 
@@ -1459,7 +1462,7 @@ def _assert_both_names_share_one_slot(root: torch.nn.Module) -> None:
     slots = set()
     for name in ("a", "b"):
         local = _registered_parameter(getattr(root.inner, name))._local_tensor
-        assert local.device.type == "cuda", f"{name} must be lowered against a CUDA parameter"
+        assert local.device.type == current_platform.device_type, f"{name} must be lowered against a CUDA parameter"
         assert local.untyped_storage().nbytes() == 0, f"{name} must carry no device bytes"
         slot = get_global_host_weight_store().slot_for_tensor(local)
         assert slot is not None, f"{name} must resolve to a slot, or its reader gathers the empty stand-in"
@@ -1477,8 +1480,37 @@ def test_a_shard_below_the_floor_is_materialized_on_the_device(dist_1rank):
 
     root.to_empty(device=torch.device("cuda"))
 
-    assert _registered_parameter(root.inner.big)._local_tensor.device.type == "cuda"
-    assert _registered_parameter(root.inner.small)._local_tensor.device.type == "cuda"
+    assert _registered_parameter(root.inner.big)._local_tensor.device.type == current_platform.device_type
+    assert _registered_parameter(root.inner.small)._local_tensor.device.type == current_platform.device_type
+
+
+@requires_cuda
+def test_shards_within_the_keep_on_device_budget_get_no_host_copy(dist_1rank):
+    """Weights covered by the prefix budget stay plain device shards with no host copy or slot."""
+    from magi_compiler.passes.weight_offload import get_global_host_weight_store
+
+    root = _shard_on_meta(dist_1rank, rows=256, cols=64)
+    _install_host_first_hooks(root.inner, keep_on_device_bytes=256 * 64 * 2)
+
+    root.to_empty(device=torch.device("cuda"))
+
+    big = _registered_parameter(root.inner.big)._local_tensor
+    assert big.device.type == current_platform.device_type and big.untyped_storage().nbytes() == 256 * 64 * 2
+    assert get_global_host_weight_store().slot_for_tensor(big) is None
+    assert _registered_parameter(root.inner.small)._local_tensor.device.type == "cpu", "small is past the budget"
+
+
+@requires_cuda
+def test_a_host_built_module_moves_weights_within_the_keep_on_device_budget_with_torch():
+    from magi_compiler.passes.weight_offload import get_global_host_weight_store
+
+    module = _install_host_first_hooks(_CompiledWeightModule(rows=256, cols=64), keep_on_device_bytes=256 * 64 * 4)
+
+    module.to("cuda")
+
+    store = get_global_host_weight_store()
+    assert store.slot_for_tensor(module.big.weight) is None and module.big.weight.untyped_storage().nbytes() > 0
+    assert store.slot_for_tensor(module.small.weight) is not None, "small is past the budget"
 
 
 @requires_cuda
@@ -1510,7 +1542,7 @@ def test_device_moves_of_a_sharded_module_change_residency_not_tensors(dist_1ran
     root.inner.to("cpu")
 
     local = _registered_parameter(root.inner.big)._local_tensor
-    assert local.device.type == "cuda" and local.untyped_storage().nbytes() == 0
+    assert local.device.type == current_platform.device_type and local.untyped_storage().nbytes() == 0
 
 
 @requires_cuda
@@ -1534,15 +1566,20 @@ def test_a_host_built_module_parks_on_its_first_move_and_moves_the_rest_with_tor
     slot = get_global_host_weight_store().slot_for_tensor(module.big.weight)
     assert slot is not None and module.big.weight.untyped_storage().nbytes() == 0
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
-    assert module.small.weight.device.type == "cuda" and module.scale.device.type == "cuda"
+    assert (
+        module.small.weight.device.type == current_platform.device_type
+        and module.scale.device.type == current_platform.device_type
+    )
 
     get_global_host_weight_store().make_weight_resident(slot)
     module.to("cpu")
-    assert not get_global_host_weight_store().is_resident(slot) and module.big.weight.device.type == "cuda"
+    assert (
+        not get_global_host_weight_store().is_resident(slot) and module.big.weight.device.type == current_platform.device_type
+    )
     assert module.small.weight.device.type == "cpu" and module.scale.device.type == "cpu"
 
     module.to("cuda")
-    assert get_global_host_weight_store().is_resident(slot) and module.small.weight.device.type == "cuda"
+    assert get_global_host_weight_store().is_resident(slot) and module.small.weight.device.type == current_platform.device_type
     torch.testing.assert_close(module.big.weight.detach().cpu(), expected)
 
 
@@ -1869,7 +1906,7 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
 
     assert _registered_parameter(root.inner.big)._local_tensor.device.type == "cpu"
     assert _registered_parameter(root.inner.big)._local_tensor.is_pinned()
-    assert root.eager.weight.device.type == "cuda", "the eager sibling must keep its device storage"
+    assert root.eager.weight.device.type == current_platform.device_type, "the eager sibling must keep its device storage"
 
     weight = _registered_parameter(root.inner.big)
     expected = torch.arange(weight._local_tensor.numel(), dtype=torch.bfloat16).reshape(weight._local_tensor.shape)
@@ -1879,7 +1916,7 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
     assert handoff_host_weights_if_pending(root.inner) == 0, "handoff must not run twice"
 
     local = _registered_parameter(root.inner.big)._local_tensor
-    assert local.device.type == "cuda", "the graph is lowered against the parameter's device"
+    assert local.device.type == current_platform.device_type, "the graph is lowered against the parameter's device"
     assert local.untyped_storage().nbytes() == 0, "no device bytes until the graph loads them"
     assert local.shape == expected.shape and local.dtype == expected.dtype
 
@@ -1952,7 +1989,9 @@ def test_handoff_preserves_a_weight_shared_with_the_eager_subtree(dist_1rank, ea
     root.to_empty(device=torch.device("cuda"))
 
     shared = _registered_parameter(root.eager)._local_tensor
-    assert shared.device.type == "cuda", "materialize must leave the shared weight where the sibling put it"
+    assert (
+        shared.device.type == current_platform.device_type
+    ), "materialize must leave the shared weight where the sibling put it"
     assert shared.untyped_storage().nbytes() > 0, "a weight the eager prologue reads must keep its storage"
 
     # ``small`` is not shared with anything, so declining ``big`` must not cost it its offload.
@@ -2205,8 +2244,8 @@ def test_a_plain_parameter_below_the_floor_stays_on_the_device():
     _install_host_first_hooks(root.inner, min_shard_mib=1.0)  # 256x256 bf16 = 128 KiB
     root.to_empty(device=torch.device("cuda"))
 
-    assert root.inner.big.weight.device.type == "cuda"
-    assert root.inner.small.weight.device.type == "cuda"
+    assert root.inner.big.weight.device.type == current_platform.device_type
+    assert root.inner.small.weight.device.type == current_platform.device_type
 
 
 class _TransposedWeightModule(torch.nn.Module):
@@ -2266,7 +2305,7 @@ def test_plain_parameter_keeps_the_layout_to_empty_would_give_it(model_cls, memo
 
     (weight,) = root.inner.parameters()
     assert not weight.is_contiguous(), "the fixture must exercise a non-contiguous layout"
-    assert weight.device.type == "cuda", "a declined weight must keep its device storage"
+    assert weight.device.type == current_platform.device_type, "a declined weight must keep its device storage"
     assert weight.stride() == expected, "host-first must preserve the layout produced by to_empty"
     if memory_format is not None:
         assert weight.is_contiguous(memory_format=memory_format)
@@ -2287,7 +2326,7 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     root.to_empty(device=torch.device("cuda"))
     assert root.inner.big.weight.device.type == "cpu"
     assert root.inner.big.weight.is_pinned()
-    assert root.eager.weight.device.type == "cuda", "the eager path must keep its device storage"
+    assert root.eager.weight.device.type == current_platform.device_type, "the eager path must keep its device storage"
 
     expected = torch.arange(root.inner.big.weight.numel(), dtype=torch.bfloat16).reshape(root.inner.big.weight.shape)
     with torch.no_grad():
@@ -2297,7 +2336,7 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     assert handoff_host_weights_if_pending(root.inner) == 0, "handoff must not run twice"
 
     weight = root.inner.big.weight
-    assert weight.device.type == "cuda", "the graph is lowered against the parameter's device"
+    assert weight.device.type == current_platform.device_type, "the graph is lowered against the parameter's device"
     assert weight.untyped_storage().nbytes() == 0, "no device bytes until the graph loads them"
     assert weight.shape == expected.shape and weight.dtype == expected.dtype
     slot = get_global_host_weight_store().slot_for_tensor(weight)

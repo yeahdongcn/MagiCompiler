@@ -170,11 +170,14 @@ def magi_compile(
             raise AssertionError(f"Instance '{owner_class.__name__}' must have forward method or pass method_name explicitly.")
         raise TypeError(f"Target '{target_func.__name__}' is not callable for {type(obj)}")
 
-    # 2. Infer dynamic dims
-    inferred_dims = dynamic_arg_dims or _infer_dynamic_arg_dims(target_func, context_name)
-    assert (
-        len(inferred_dims) > 0
-    ), f"No dynamic dimensions found in {context_name}. Please provide dynamic_arg_dims explicitly."
+    # 2. Infer dynamic dims (explicit {} opts into static-shape compilation)
+    if dynamic_arg_dims is None:
+        inferred_dims = _infer_dynamic_arg_dims(target_func, context_name)
+        assert (
+            len(inferred_dims) > 0
+        ), f"No dynamic dimensions found in {context_name}. Please provide dynamic_arg_dims explicitly."
+    else:
+        inferred_dims = dynamic_arg_dims
 
     _check_dynamic_arg_dims(inferred_dims, target_func)
 

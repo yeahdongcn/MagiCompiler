@@ -30,6 +30,7 @@ from magi_compiler.config import CompileConfig, model_rank_dir_name
 from magi_compiler.magi_backend._aot_compat import extract_aot_artifacts_from_fn, load_aot_artifacts, save_aot_artifacts
 from magi_compiler.magi_backend.magi_backend import init_backend
 from magi_compiler.magi_depyf.timeline import emit_after_dynamo_bytecode_transform, observe_lifecycle
+from magi_compiler.platforms import current_platform
 from magi_compiler.utils import OrderedSet, compute_code_hash, compute_hash, compute_module_state_hash, magi_logger
 
 
@@ -143,7 +144,11 @@ class MagiCompileState:
         # delegates to ``torch._dynamo.aot_compile.aot_compile_fullgraph``
         # (aot_compile.py:108).
         self.compiled_entry = torch.compile(
-            self.original_entry, fullgraph=True, dynamic=True, backend=backend, options=options
+            self.original_entry,
+            fullgraph=True,
+            dynamic=bool(self.dynamic_arg_dims),
+            backend=backend,
+            options=options,
         )
 
     @property
@@ -162,6 +167,7 @@ class MagiCompileState:
         """
         hash_key = compute_hash(
             [
+                current_platform.cache_config_factors(),
                 self.original_entry,
                 self.model_tag,
                 self.compile_config.hash,

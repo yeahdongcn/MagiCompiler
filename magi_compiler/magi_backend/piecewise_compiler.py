@@ -418,13 +418,19 @@ class InductorStandaloneAdaptor(CompilerInterface):
             current_config["compile_threads"] = int(os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "1"))
         if inductor_compile_config is not None:
             current_config.update(inductor_compile_config)
-        if isinstance(runtime_shape, int):
-            current_config.update(
-                {
-                    "max_autotune": self.compile_config.enable_inductor_max_autotune,
-                    "coordinate_descent_tuning": self.compile_config.enable_inductor_coordinate_descent_tuning,
-                }
-            )
+        has_symbolic_inputs = any(
+            isinstance(x, torch.SymInt)
+            or (isinstance(x, torch.Tensor) and any(isinstance(s, torch.SymInt) for s in x.shape))
+            for x in example_inputs
+        )
+        if isinstance(runtime_shape, int) or not has_symbolic_inputs:
+            if isinstance(runtime_shape, int):
+                current_config.update(
+                    {
+                        "max_autotune": self.compile_config.enable_inductor_max_autotune,
+                        "coordinate_descent_tuning": self.compile_config.enable_inductor_coordinate_descent_tuning,
+                    }
+                )
             dynamic_shapes = "from_example_inputs"
         else:
             dynamic_shapes = "from_tracing_context"
@@ -442,7 +448,10 @@ class InductorStandaloneAdaptor(CompilerInterface):
         stride_ctx, captured_strides = _intercept_inductor_output_strides()
         index_dtype_ctx = (
             _require_32bit_indexing_for_every_shape()
-            if self.compile_config.pass_config.force_int64_indexing_for_dynamic_shapes
+            if (
+                self.compile_config.pass_config.force_int64_indexing_for_dynamic_shapes
+                and dynamic_shapes == "from_tracing_context"
+            )
             else contextlib.nullcontext()
         )
 

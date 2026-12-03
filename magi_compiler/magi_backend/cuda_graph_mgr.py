@@ -230,11 +230,22 @@ class ArgsUtils:
         sliced_tensors: List[torch.Tensor], static_tensors: List[torch.Tensor]
     ) -> List[torch.Tensor]:
         for sliced_tensor, static_tensor in zip(sliced_tensors, static_tensors):
-            if not sliced_tensor.data_ptr() == static_tensor.data_ptr():
-                slices = [slice(None)] * static_tensor.ndim
-                for i in range(sliced_tensor.ndim):
-                    slices[i] = slice(0, sliced_tensor.shape[i])
-                static_tensor[tuple(slices)].copy_(sliced_tensor)
+            if sliced_tensor.data_ptr() != static_tensor.data_ptr():
+                if sliced_tensor.shape == static_tensor.shape:
+                    static_tensor.copy_(sliced_tensor)
+                else:
+                    slices = tuple(slice(0, s) for s in sliced_tensor.shape)
+                    static_tensor[slices].copy_(sliced_tensor)
+
+    @staticmethod
+    def is_immutable_output_template(obj: Any) -> bool:
+        if isinstance(obj, FakeTensor) or isinstance(obj, torch.nn.Parameter):
+            return True
+        if obj is None or isinstance(obj, (int, float, str, bool)):
+            return True
+        if isinstance(obj, tuple) and type(obj) is tuple:
+            return all(ArgsUtils.is_immutable_output_template(item) for item in obj)
+        return False
 
     @staticmethod
     @nvtx.instrument_nvtx
@@ -246,9 +257,12 @@ class ArgsUtils:
             if (isinstance(o, torch.Tensor) and not isinstance(o, torch.nn.Parameter)) or isinstance(o, FakeTensor):
                 # Replace with the corresponding sliced tensor
                 static_tensor = static_tensors[tensor_idx]
-                shape_to_slice = o.shape
-                slices = [slice(0, dim_size) for dim_size in shape_to_slice]
-                result_tensor = static_tensor[tuple(slices)]
+                shape_to_slice = tuple(o.shape)
+                if shape_to_slice == tuple(static_tensor.shape):
+                    result_tensor = static_tensor
+                else:
+                    slices = tuple(slice(0, dim_size) for dim_size in shape_to_slice)
+                    result_tensor = static_tensor[slices]
                 tensor_idx += 1
                 return result_tensor
 
@@ -374,6 +388,20 @@ class CudaGraphMgr:
         self.cache: Dict[StaticSignature, StaticTensorEntry] = dict()
         self.graph_mem_pool: Optional[torch.cuda.graph_pool_handle] = None
         self.check_output_inconsistency = False  # Not enabled by default
+        self._fast_inline_specs: Dict[str, Tuple[int, Tuple[int, ...], Tuple[int, ...]]] = dict()
+        self._fast_inline_entries: Dict[
+            Tuple[Any, ...],
+            Tuple[
+                StaticSignature,
+                StaticTensorEntry,
+                GraphEntry,
+                Tuple[torch.Tensor, ...],
+                Any,
+                bool,
+                Any,
+                List[torch.Tensor],
+            ],
+        ] = dict()
 
     @property
     def graph_count(self) -> int:
@@ -698,11 +726,55 @@ class CudaGraphMgr:
         """Try to replay the CUDA Graph inline for fast execution."""
         try:
             func_name = func.__qualname__
+            if not kwargs and not self.check_output_inconsistency:
+                spec = self._fast_inline_specs.get(func_name)
+                if spec is not None and len(args) == spec[0]:
+                    _, t_idx, l_idx = spec
+                    fast_key = (
+                        func_name,
+                        layer_number,
+                        tuple(args[i].shape for i in t_idx),
+                        tuple(args[i].dtype for i in t_idx),
+                        tuple(args[i] for i in l_idx),
+                    )
+                    fast_entry = self._fast_inline_entries.get(fast_key)
+                    if fast_entry is not None:
+                        (
+                            f_static_sig,
+                            f_tensor_entry,
+                            f_graph_entry,
+                            f_static_in,
+                            f_cached_out,
+                            f_is_immut,
+                            f_out_tmpl,
+                            f_static_out,
+                        ) = fast_entry
+                        if (
+                            self.cache.get(f_static_sig) is f_tensor_entry
+                            and f_graph_entry.graph is not None
+                            and not f_graph_entry.inconsistent
+                            and not f_graph_entry.invalid
+                        ):
+                            for arg_pos, static_t in zip(t_idx, f_static_in):
+                                inp = args[arg_pos]
+                                if inp.data_ptr() != static_t.data_ptr():
+                                    if inp.shape == static_t.shape:
+                                        static_t.copy_(inp)
+                                    else:
+                                        static_t[tuple(slice(0, s) for s in inp.shape)].copy_(inp)
+                            f_graph_entry.graph.replay()
+                            if f_is_immut:
+                                return True, f_cached_out
+                            return True, ArgsUtils.replace_static_with_sliced(f_out_tmpl, f_static_out)
+                        self._fast_inline_entries.pop(fast_key, None)
+
             input_obj = {"args": args, "kwargs": kwargs}
 
             input_tensors, input_tensor_names, literals = ArgsUtils.try_fx_extract_core(input_obj)
+            flat_args_ok = input_tensors is not None
             if None in (input_tensors, input_tensor_names, literals):
                 input_tensors, input_tensor_names, literals = ArgsUtils.recursive_extract_core(input_obj)
+                flat_args_ok = False
             input_static_sig, input_dynamic_sig = ArgsUtils.generate_both_signatures_from_tensors(
                 func_name, input_tensors, input_tensor_names, literals
             )
@@ -739,6 +811,32 @@ class CudaGraphMgr:
                     )
                     self.set_graph_inconsistent(input_static_sig, input_dynamic_sig, layer_number)
                     return False, None
+            elif flat_args_ok and not kwargs and all(
+                isinstance(a, torch.Tensor) or a is None or isinstance(a, (int, float, str, bool)) for a in args
+            ):
+                t_idx = tuple(
+                    i for i, a in enumerate(args) if isinstance(a, torch.Tensor) and not isinstance(a, torch.nn.Parameter)
+                )
+                l_idx = tuple(i for i, a in enumerate(args) if isinstance(a, (int, float, str, bool)))
+                self._fast_inline_specs[func_name] = (len(args), t_idx, l_idx)
+                fast_key = (
+                    func_name,
+                    layer_number,
+                    tuple(args[i].shape for i in t_idx),
+                    tuple(args[i].dtype for i in t_idx),
+                    tuple(args[i] for i in l_idx),
+                )
+                is_immut = ArgsUtils.is_immutable_output_template(output_template)
+                self._fast_inline_entries[fast_key] = (
+                    input_static_sig,
+                    static_tensor_entry,
+                    graph_entry,
+                    tuple(static_input_tensors),
+                    output_obj if is_immut else None,
+                    is_immut,
+                    output_template,
+                    static_output_tensors,
+                )
             return True, output_obj
         except KeyError:
             return False, None

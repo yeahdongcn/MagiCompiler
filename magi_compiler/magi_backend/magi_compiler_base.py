@@ -144,7 +144,11 @@ class MagiCompileState:
         # delegates to ``torch._dynamo.aot_compile.aot_compile_fullgraph``
         # (aot_compile.py:108).
         self.compiled_entry = torch.compile(
-            self.original_entry, fullgraph=True, dynamic=True, backend=backend, options=options
+            self.original_entry,
+            fullgraph=True,
+            dynamic=bool(self.dynamic_arg_dims),
+            backend=backend,
+            options=options,
         )
 
     @property

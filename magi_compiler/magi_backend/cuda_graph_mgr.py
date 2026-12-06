@@ -14,13 +14,33 @@
 
 from dataclasses import dataclass, fields, is_dataclass
 from functools import wraps
+import os
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
+import torch.distributed as dist
 
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
 from magi_compiler.platforms import current_platform
 from magi_compiler.utils import magi_logger, nvtx
+
+
+def _should_sync_distributed_cudagraph_ranks(sync_ranks: bool) -> bool:
+    if not sync_ranks:
+        return False
+    raw = os.environ.get("MAGI_CUDAGRAPH_SYNC_RANKS")
+    if raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+
+
+def _sync_distributed_cudagraph_ranks(sync_ranks: bool = True) -> None:
+    """Align distributed ranks around eager warmup and stream graph capture."""
+    if not _should_sync_distributed_cudagraph_ranks(sync_ranks):
+        return
+    if current_platform.is_available():
+        current_platform.synchronize()
+    dist.barrier()
 
 
 class InplaceSubstituteFakeClass:
@@ -580,12 +600,15 @@ class CudaGraphMgr:
         input_obj: Any,
         static_input_tensors: List[torch.Tensor],
         static_output_tensors: List[torch.Tensor],
+        *,
+        sync_ranks: bool = False,
     ) -> torch.cuda.CUDAGraph:
         init_cudagraph_global_pool()
         _set_capture_start()
         try:
             graph = torch.cuda.CUDAGraph()
             _static_input_obj = ArgsUtils.replace_sliced_with_static(input_obj, static_input_tensors)
+            _sync_distributed_cudagraph_ranks(sync_ranks)
             s = None
             with (
                 torch.cuda.graph(
@@ -595,8 +618,10 @@ class CudaGraphMgr:
             ):
                 _sliced_output_obj = func(*_static_input_obj["args"], **_static_input_obj["kwargs"])
                 _static_output_obj = ArgsUtils.replace_sliced_with_static(_sliced_output_obj, static_output_tensors)
+            _sync_distributed_cudagraph_ranks(sync_ranks)
         except Exception as e:
-            torch.cuda.synchronize()
+            if current_platform.is_available():
+                current_platform.synchronize()
             _set_capture_end()
             raise e
         _set_capture_end()
@@ -642,6 +667,8 @@ class CudaGraphMgr:
         layer_number: int,
         input_static_sig: StaticSignature,
         input_dynamic_sig: DynamicSignature,
+        *,
+        sync_ranks: bool = False,
     ) -> Any:
         """Capture a new CUDA Graph and cache it."""
         # Access static tensors from cache
@@ -657,6 +684,7 @@ class CudaGraphMgr:
             input_obj=input_obj,
             static_input_tensors=static_input_tensors,
             static_output_tensors=static_output_tensors,
+            sync_ranks=sync_ranks,
         )
 
         # Cache the captured graph
@@ -712,8 +740,6 @@ class CudaGraphMgr:
 
             if static_t.shape == new_shape:
                 expanded_tensors.append(static_t)
-            elif new_shape == new_t.shape:
-                expanded_tensors.append(new_t)
             else:
                 expanded_tensor = torch.empty(new_shape, dtype=static_t.dtype, device=static_t.device)
                 expanded_tensors.append(expanded_tensor)
@@ -849,7 +875,14 @@ class CudaGraphMgr:
             raise e
 
     @nvtx.instrument_nvtx
-    def run(self, func: Callable, *args, layer_number: Optional[int], **kwargs) -> Union[torch.Tensor, List[torch.Tensor]]:
+    def run(
+        self,
+        func: Callable,
+        *args,
+        layer_number: Optional[int],
+        _sync_ranks: bool = False,
+        **kwargs,
+    ) -> Union[torch.Tensor, List[torch.Tensor]]:
         """Run the function with CUDA Graph optimization if possible."""
 
         # Try inline replay first
@@ -879,7 +912,8 @@ class CudaGraphMgr:
                 static_input_tensors, input_tensors, input_static_sig
             )
 
-        # Warmup run
+        # Warmup run (align distributed ranks first so slow compile ranks finish before collective warmup)
+        _sync_distributed_cudagraph_ranks(_sync_ranks)
         warmup_output_obj = self.warmup_run(func, *args, **kwargs)
 
         # Check input signature consistency after warmup
@@ -914,9 +948,11 @@ class CudaGraphMgr:
                     self.add_template_entry(input_static_sig, input_dynamic_sig, warmup_output_obj)
 
         else:
-            # Create new static tensor entry
+            # Create dedicated static buffers so future graph replays never mutate caller-held step-0 tensors
             output_tensors, _, _ = ArgsUtils.recursive_extract_core(warmup_output_obj, extract_literals=False)
-            self.add_static_entry(input_static_sig, input_tensors, output_tensors)
+            static_in_buffers = [torch.empty_like(t) for t in input_tensors]
+            static_out_buffers = [torch.empty_like(t) for t in output_tensors]
+            self.add_static_entry(input_static_sig, static_in_buffers, static_out_buffers)
             self.add_template_entry(input_static_sig, input_dynamic_sig, warmup_output_obj)
 
         # Capture and cache new CUDA Graph
@@ -926,6 +962,7 @@ class CudaGraphMgr:
             layer_number=layer_number,
             input_static_sig=input_static_sig,
             input_dynamic_sig=input_dynamic_sig,
+            sync_ranks=_sync_ranks,
         )
 
         magi_logger.info(
@@ -995,7 +1032,12 @@ def cuda_graph_enable_if(condition: Callable):
 
 
 @observe_lifecycle("cudagraph_wrap")
-def gen_wrap_func_for_cudagraph(func: Callable, mode_prefix: str, target_prefix=None) -> Callable:
+def gen_wrap_func_for_cudagraph(
+    func: Callable,
+    mode_prefix: str,
+    target_prefix=None,
+    sync_ranks: Optional[bool] = None,
+) -> Callable:
     """
     Wrap the given function for CUDA Graph:
     1. Generate a unique __qualname__ for caching
@@ -1007,11 +1049,18 @@ def gen_wrap_func_for_cudagraph(func: Callable, mode_prefix: str, target_prefix=
         wrapped_func_name = f"Athena_CUDAGraph_{mode_prefix}_{func_id}"
     else:  # piecewise
         wrapped_func_name = f"Athena_CUDAGraph_{mode_prefix}_{target_prefix}_{func_id}"
+    resolved_sync_ranks = (mode_prefix == "full") if sync_ranks is None else bool(sync_ranks)
 
     @nvtx.instrument_nvtx
     def wrapped_func(*args, **kwargs):
         layer_number = kwargs.pop("layer_number", None)
-        res = cuda_graph_mgr().run(func, *args, layer_number=layer_number, **kwargs)
+        res = cuda_graph_mgr().run(
+            func,
+            *args,
+            layer_number=layer_number,
+            _sync_ranks=resolved_sync_ranks,
+            **kwargs,
+        )
         return res
 
     func.__qualname__ = wrapped_func_name

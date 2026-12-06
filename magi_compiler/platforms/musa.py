@@ -262,6 +262,10 @@ class MusaPlatform(Platform):
     def current_device(self) -> int:
         return torch.musa.current_device()
 
+    def synchronize(self) -> None:
+        if self.is_available():
+            torch.musa.synchronize()
+
     def get_torch_device(self, index: int | None = None) -> torch.device:
         device_idx = self.current_device() if index is None else index
         return torch.device("musa", device_idx)

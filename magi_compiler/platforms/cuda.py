@@ -42,6 +42,10 @@ class CudaPlatform(Platform):
     def current_device(self) -> int:
         return torch.cuda.current_device()
 
+    def synchronize(self) -> None:
+        if self.is_available():
+            torch.cuda.synchronize()
+
     def get_torch_device(self, index: int | None = None) -> torch.device:
         device_idx = self.current_device() if index is None else index
         return torch.device("cuda", device_idx)

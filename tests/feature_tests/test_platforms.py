@@ -479,3 +479,132 @@ def test_offload_keep_on_device_mib_prefix_budget():
         meta_mod = _ThreeLinearModule()
     selected = _select_meta_weight_names(meta_mod, recurse=True, min_weight_bytes=0, keep_on_device_bytes=1500)
     assert list(selected.values()) == ["l2.weight", "l3.weight"]
+
+
+def test_cudagraph_distributed_rank_sync_and_static_buffer_isolation(monkeypatch):
+    from magi_compiler.magi_backend import cuda_graph_mgr as cgm
+
+    assert callable(getattr(Platform, "synchronize", None))
+    assert callable(getattr(CudaPlatform, "synchronize", None))
+    assert callable(getattr(MusaPlatform, "synchronize", None))
+
+    events: list[str] = []
+
+    class _SyncPlatform(Platform):
+        _enum = PlatformEnum.MUSA
+        device_type = "musa"
+
+        def is_available(self) -> bool:
+            return True
+
+        def synchronize(self) -> None:
+            events.append("sync")
+
+    reset_current_platform(_SyncPlatform())
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "barrier", lambda: events.append("barrier"))
+
+    monkeypatch.delenv("MAGI_CUDAGRAPH_SYNC_RANKS", raising=False)
+    cgm._sync_distributed_cudagraph_ranks(sync_ranks=True)
+    assert events == ["sync", "barrier"]
+
+    events.clear()
+    cgm._sync_distributed_cudagraph_ranks(sync_ranks=False)
+    assert events == []
+
+    monkeypatch.setenv("MAGI_CUDAGRAPH_SYNC_RANKS", "0")
+    cgm._sync_distributed_cudagraph_ranks(sync_ranks=True)
+    assert events == []
+
+    # Verify FULL mode enables rank sync on cold capture while PIECEWISE leaves it off by default,
+    # and dedicated static buffers do not alias caller inputs/outputs.
+    monkeypatch.delenv("MAGI_CUDAGRAPH_SYNC_RANKS", raising=False)
+    mgr = cgm.CudaGraphMgr()
+
+    class _DummyGraph:
+        def __init__(self) -> None:
+            self.replays = 0
+
+        def replay(self) -> None:
+            self.replays += 1
+            events.append("replay")
+
+    dummy_graph = _DummyGraph()
+    monkeypatch.setattr(mgr, "warmup_run", lambda fn, *a, **kw: (events.append("warmup") or fn(*a, **kw)))
+
+    def _fake_capture(func, input_obj, static_input_tensors, static_output_tensors, *, sync_ranks=False):
+        cgm._sync_distributed_cudagraph_ranks(sync_ranks)
+        events.append("capture")
+        out = func(*input_obj["args"], **input_obj["kwargs"])
+        cgm.ArgsUtils.replace_sliced_with_static(out, static_output_tensors)
+        cgm._sync_distributed_cudagraph_ranks(sync_ranks)
+        return dummy_graph
+
+    monkeypatch.setattr(mgr, "wrapped_graph_capture", _fake_capture)
+    monkeypatch.setattr(cgm, "cuda_graph_mgr", lambda: mgr)
+
+    def _step(x: torch.Tensor) -> torch.Tensor:
+        return x * 2.0
+
+    wrapped_full = cgm.gen_wrap_func_for_cudagraph(_step, mode_prefix="full")
+    x0 = torch.tensor([[1.0, 2.0]])
+    y0 = wrapped_full(x0)
+    assert torch.equal(y0, torch.tensor([[2.0, 4.0]]))
+    assert events == ["sync", "barrier", "warmup", "sync", "barrier", "capture", "sync", "barrier"]
+
+    # Replay path must not invoke barriers and must not overwrite x0 or y0 in place.
+    events.clear()
+    x1 = torch.tensor([[10.0, 20.0]])
+    y1 = wrapped_full(x1)
+    assert events == ["replay"]
+    assert torch.equal(x0, torch.tensor([[1.0, 2.0]]))
+    assert torch.equal(y0, torch.tensor([[2.0, 4.0]]))
+    assert y1.data_ptr() != y0.data_ptr()
+
+
+def test_mark_static_shapes_snapshots_dicts_and_skips_callables(monkeypatch):
+    import inspect
+    import weakref
+    from magi_compiler._api import _mark_static_shapes
+
+    marked: list[tuple[int, int]] = []
+
+    class _MutatingCarrier:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self.tensor = tensor
+
+    param = torch.randn(4, 8)
+    unreached_global = torch.randn(2, 2)
+    carrier = _MutatingCarrier(param)
+
+    def _fake_mark_static(t: torch.Tensor, dim_idx: int) -> None:
+        # Simulate concurrent/side-effect dict mutation during traversal.
+        carrier.__dict__[f"extra_{dim_idx}"] = dim_idx
+        marked.append((id(t), dim_idx))
+
+    monkeypatch.setattr(torch._dynamo, "mark_static", _fake_mark_static)
+
+    class _Owner(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.carrier = carrier
+            self.callback = lambda: unreached_global
+            self.mod_ref = types
+            self.weak = weakref.ref(unreached_global)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    owner = _Owner()
+    x = torch.randn(3, 5)
+    bound = inspect.signature(owner.forward).bind(x)
+    _mark_static_shapes(bound, {id(x): {0}}, owner=owner)
+
+    assert (id(x), 1) in marked
+    assert (id(x), 0) not in marked
+    assert (id(param), 0) in marked and (id(param), 1) in marked
+    assert all(tid != id(unreached_global) for tid, _ in marked)
+
+

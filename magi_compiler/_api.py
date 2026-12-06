@@ -19,6 +19,7 @@ import os
 import shutil
 import socket
 import time
+import types
 import weakref
 from collections.abc import Collection, Sequence
 from contextlib import contextmanager
@@ -444,10 +445,26 @@ def _mark_static_shapes(bound, dynamic_records, owner=None):
     dynamic_records is a dictionary that maps the id of the tensor to the set of dynamic dimensions.
     """
     visited = set()
+    skip_types = (
+        int,
+        float,
+        str,
+        bool,
+        bytes,
+        type(None),
+        type,
+        types.ModuleType,
+        types.FunctionType,
+        types.BuiltinFunctionType,
+        types.MethodType,
+        types.CodeType,
+        types.FrameType,
+        weakref.ReferenceType,
+    )
 
     def traverse_and_mark(obj):
         obj_id = id(obj)
-        if obj_id in visited or isinstance(obj, (int, float, str, bool, type(None))):
+        if obj_id in visited or isinstance(obj, skip_types):
             return
         visited.add(obj_id)
 
@@ -459,15 +476,15 @@ def _mark_static_shapes(bound, dynamic_records, owner=None):
             return
 
         if isinstance(obj, (list, tuple, set)):
-            for item in obj:
+            for item in tuple(obj):
                 traverse_and_mark(item)
 
         elif isinstance(obj, dict):
-            for val in obj.values():
+            for val in tuple(obj.values()):
                 traverse_and_mark(val)
 
         elif hasattr(obj, '__dict__'):
-            for val in vars(obj).values():
+            for val in tuple(vars(obj).values()):
                 traverse_and_mark(val)
 
         elif hasattr(obj, '__slots__'):
@@ -475,7 +492,7 @@ def _mark_static_shapes(bound, dynamic_records, owner=None):
                 if hasattr(obj, slot):
                     traverse_and_mark(getattr(obj, slot))
 
-    for arg_val in bound.arguments.values():
+    for arg_val in tuple(bound.arguments.values()):
         traverse_and_mark(arg_val)
 
     if owner is not None:

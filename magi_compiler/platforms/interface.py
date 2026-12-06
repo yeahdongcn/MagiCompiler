@@ -98,6 +98,9 @@ class Platform:
     def current_device(self) -> int:
         return 0
 
+    def synchronize(self) -> None:
+        return None
+
     def get_torch_device(self, index: int | None = None) -> torch.device:
         return torch.device("cpu")
 

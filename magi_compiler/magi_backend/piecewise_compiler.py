@@ -414,8 +414,10 @@ class InductorStandaloneAdaptor(CompilerInterface):
         # Graph partition only serves Inductor's own CUDA graphs, which MagiCompiler never enables; before PT 2.10 its
         # free-symbol walk is exponential in the depth of a chain of multi-output extern kernels (custom ops).
         current_config: dict[str, Any] = {"triton.autotune_at_compile_time": False, "graph_partition": False}
-        if current_platform.is_musa() and not os.environ.get("TORCH_COMPILE_THREADS"):
-            current_config["compile_threads"] = int(os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "1"))
+        if current_platform.is_musa():
+            current_config["triton.autotune_pointwise"] = bool(current_platform.runtime_pointwise_autotune)
+            if not os.environ.get("TORCH_COMPILE_THREADS"):
+                current_config["compile_threads"] = int(os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "1"))
         if inductor_compile_config is not None:
             current_config.update(inductor_compile_config)
         has_symbolic_inputs = any(

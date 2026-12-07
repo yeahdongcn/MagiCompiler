@@ -75,6 +75,11 @@ class PiecewiseBackend:
             self.concrete_size_entries[shape] = ConcreteSizeEntry(
                 runtime_shape=shape, runnable=self.compiled_graph_for_general_shape
             )
+        if not self.sym_shape_indices:
+            magi_logger.debug(
+                "Piecewise subgraph %d has no symbolic shape indices; using static compiled graph directly.",
+                self.piecewise_compile_index,
+            )
 
     def check_for_ending_compilation(self):
         if self.is_last_graph and not self.to_be_compiled_sizes:
@@ -86,8 +91,7 @@ class PiecewiseBackend:
             self.check_for_ending_compilation()
             return self.compiled_graph_for_general_shape(*args)
 
-        if len(self.sym_shape_indices) == 0:
-            magi_logger.info("No symbolic shape indices found, falling back to general shape compiled graph")
+        if not self.sym_shape_indices:
             return self.compiled_graph_for_general_shape(*args)
         runtime_shape = args[self.sym_shape_indices[0]]
         if runtime_shape not in self.concrete_size_entries:

@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .platforms import bootstrap_platform, current_platform
+
+bootstrap_platform()
+
 from .api import magi_compile, magi_register_custom_op
 
 try:
@@ -19,4 +23,4 @@ try:
 except ModuleNotFoundError:
     __version__ = "0.0.0+unknown"
 
-__all__ = ["magi_compile", "magi_register_custom_op", "__version__"]
+__all__ = ["magi_compile", "magi_register_custom_op", "current_platform", "__version__"]

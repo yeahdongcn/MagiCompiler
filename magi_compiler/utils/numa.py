@@ -22,7 +22,7 @@ import platform
 from contextlib import contextmanager
 from typing import Iterator, Literal, Sequence
 
-import torch
+from magi_compiler.platforms import current_platform
 
 from .logger import magi_logger
 
@@ -54,16 +54,11 @@ def online_numa_nodes() -> list[int]:
 
 
 def cuda_device_numa_node(device_index: int) -> int | None:
-    """The NUMA node a CUDA device's PCIe link attaches to, or None when the platform does not say."""
-    properties = torch.cuda.get_device_properties(device_index)
-    pci_address = f"{properties.pci_domain_id:04x}:{properties.pci_bus_id:02x}:{properties.pci_device_id:02x}.0"
-    try:
-        with open(f"/sys/bus/pci/devices/{pci_address}/numa_node") as numa_node_file:
-            numa_node = int(numa_node_file.read())
-    except OSError:
-        return None
-    # -1 is the kernel's "no NUMA affinity".
-    return numa_node if numa_node >= 0 else None
+    """The NUMA node an accelerator device's PCIe link attaches to, or None when unknown."""
+    return current_platform.get_device_numa_node(device_index)
+
+
+device_numa_node = cuda_device_numa_node
 
 
 @contextmanager

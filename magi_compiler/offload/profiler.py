@@ -16,6 +16,8 @@ from typing import Dict
 
 import torch
 
+from magi_compiler.platforms import current_platform
+
 
 class OffloadProfiler:
     def __init__(self):
@@ -34,7 +36,11 @@ class OffloadProfiler:
         end_event.record(stream)
         self.compute_events[name]["end"] = end_event
 
-    def get_h2d_bandwidth(self, size_mb=1024, iters=3, warmup=3, dtype=torch.float32, device=torch.device("cuda")):
+    def get_h2d_bandwidth(
+        self, size_mb=1024, iters=3, warmup=3, dtype=torch.float32, device: torch.device | None = None
+    ):
+        if device is None:
+            device = current_platform.get_torch_device()
         torch.cuda.synchronize()
 
         num_elements = size_mb * 1024 * 1024 // torch.tensor([], dtype=dtype).element_size()

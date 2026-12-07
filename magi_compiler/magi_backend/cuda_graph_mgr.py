@@ -14,12 +14,33 @@
 
 from dataclasses import dataclass, fields, is_dataclass
 from functools import wraps
+import os
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
+import torch.distributed as dist
 
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
+from magi_compiler.platforms import current_platform
 from magi_compiler.utils import magi_logger, nvtx
+
+
+def _should_sync_distributed_cudagraph_ranks(sync_ranks: bool) -> bool:
+    if not sync_ranks:
+        return False
+    raw = os.environ.get("MAGI_CUDAGRAPH_SYNC_RANKS")
+    if raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+
+
+def _sync_distributed_cudagraph_ranks(sync_ranks: bool = True) -> None:
+    """Align distributed ranks around eager warmup and stream graph capture."""
+    if not _should_sync_distributed_cudagraph_ranks(sync_ranks):
+        return
+    if current_platform.is_available():
+        current_platform.synchronize()
+    dist.barrier()
 
 
 class InplaceSubstituteFakeClass:
@@ -229,11 +250,22 @@ class ArgsUtils:
         sliced_tensors: List[torch.Tensor], static_tensors: List[torch.Tensor]
     ) -> List[torch.Tensor]:
         for sliced_tensor, static_tensor in zip(sliced_tensors, static_tensors):
-            if not sliced_tensor.data_ptr() == static_tensor.data_ptr():
-                slices = [slice(None)] * static_tensor.ndim
-                for i in range(sliced_tensor.ndim):
-                    slices[i] = slice(0, sliced_tensor.shape[i])
-                static_tensor[tuple(slices)].copy_(sliced_tensor)
+            if sliced_tensor.data_ptr() != static_tensor.data_ptr():
+                if sliced_tensor.shape == static_tensor.shape:
+                    static_tensor.copy_(sliced_tensor)
+                else:
+                    slices = tuple(slice(0, s) for s in sliced_tensor.shape)
+                    static_tensor[slices].copy_(sliced_tensor)
+
+    @staticmethod
+    def is_immutable_output_template(obj: Any) -> bool:
+        if isinstance(obj, FakeTensor) or isinstance(obj, torch.nn.Parameter):
+            return True
+        if obj is None or isinstance(obj, (int, float, str, bool)):
+            return True
+        if isinstance(obj, tuple) and type(obj) is tuple:
+            return all(ArgsUtils.is_immutable_output_template(item) for item in obj)
+        return False
 
     @staticmethod
     @nvtx.instrument_nvtx
@@ -245,9 +277,12 @@ class ArgsUtils:
             if (isinstance(o, torch.Tensor) and not isinstance(o, torch.nn.Parameter)) or isinstance(o, FakeTensor):
                 # Replace with the corresponding sliced tensor
                 static_tensor = static_tensors[tensor_idx]
-                shape_to_slice = o.shape
-                slices = [slice(0, dim_size) for dim_size in shape_to_slice]
-                result_tensor = static_tensor[tuple(slices)]
+                shape_to_slice = tuple(o.shape)
+                if shape_to_slice == tuple(static_tensor.shape):
+                    result_tensor = static_tensor
+                else:
+                    slices = tuple(slice(0, dim_size) for dim_size in shape_to_slice)
+                    result_tensor = static_tensor[slices]
                 tensor_idx += 1
                 return result_tensor
 
@@ -373,6 +408,20 @@ class CudaGraphMgr:
         self.cache: Dict[StaticSignature, StaticTensorEntry] = dict()
         self.graph_mem_pool: Optional[torch.cuda.graph_pool_handle] = None
         self.check_output_inconsistency = False  # Not enabled by default
+        self._fast_inline_specs: Dict[str, Tuple[int, Tuple[int, ...], Tuple[int, ...]]] = dict()
+        self._fast_inline_entries: Dict[
+            Tuple[Any, ...],
+            Tuple[
+                StaticSignature,
+                StaticTensorEntry,
+                GraphEntry,
+                Tuple[torch.Tensor, ...],
+                Any,
+                bool,
+                Any,
+                List[torch.Tensor],
+            ],
+        ] = dict()
 
     @property
     def graph_count(self) -> int:
@@ -551,18 +600,28 @@ class CudaGraphMgr:
         input_obj: Any,
         static_input_tensors: List[torch.Tensor],
         static_output_tensors: List[torch.Tensor],
+        *,
+        sync_ranks: bool = False,
     ) -> torch.cuda.CUDAGraph:
         init_cudagraph_global_pool()
         _set_capture_start()
         try:
             graph = torch.cuda.CUDAGraph()
             _static_input_obj = ArgsUtils.replace_sliced_with_static(input_obj, static_input_tensors)
+            _sync_distributed_cudagraph_ranks(sync_ranks)
             s = None
-            with torch.cuda.graph(graph, pool=self.graph_mem_pool, stream=s), torch.no_grad():
+            with (
+                torch.cuda.graph(
+                    graph, pool=self.graph_mem_pool, stream=s, capture_error_mode=current_platform.graph_capture_error_mode
+                ),
+                torch.no_grad(),
+            ):
                 _sliced_output_obj = func(*_static_input_obj["args"], **_static_input_obj["kwargs"])
                 _static_output_obj = ArgsUtils.replace_sliced_with_static(_sliced_output_obj, static_output_tensors)
+            _sync_distributed_cudagraph_ranks(sync_ranks)
         except Exception as e:
-            torch.cuda.synchronize()
+            if current_platform.is_available():
+                current_platform.synchronize()
             _set_capture_end()
             raise e
         _set_capture_end()
@@ -608,6 +667,8 @@ class CudaGraphMgr:
         layer_number: int,
         input_static_sig: StaticSignature,
         input_dynamic_sig: DynamicSignature,
+        *,
+        sync_ranks: bool = False,
     ) -> Any:
         """Capture a new CUDA Graph and cache it."""
         # Access static tensors from cache
@@ -623,6 +684,7 @@ class CudaGraphMgr:
             input_obj=input_obj,
             static_input_tensors=static_input_tensors,
             static_output_tensors=static_output_tensors,
+            sync_ranks=sync_ranks,
         )
 
         # Cache the captured graph
@@ -678,8 +740,6 @@ class CudaGraphMgr:
 
             if static_t.shape == new_shape:
                 expanded_tensors.append(static_t)
-            elif new_shape == new_t.shape:
-                expanded_tensors.append(new_t)
             else:
                 expanded_tensor = torch.empty(new_shape, dtype=static_t.dtype, device=static_t.device)
                 expanded_tensors.append(expanded_tensor)
@@ -692,11 +752,55 @@ class CudaGraphMgr:
         """Try to replay the CUDA Graph inline for fast execution."""
         try:
             func_name = func.__qualname__
+            if not kwargs and not self.check_output_inconsistency:
+                spec = self._fast_inline_specs.get(func_name)
+                if spec is not None and len(args) == spec[0]:
+                    _, t_idx, l_idx = spec
+                    fast_key = (
+                        func_name,
+                        layer_number,
+                        tuple(args[i].shape for i in t_idx),
+                        tuple(args[i].dtype for i in t_idx),
+                        tuple(args[i] for i in l_idx),
+                    )
+                    fast_entry = self._fast_inline_entries.get(fast_key)
+                    if fast_entry is not None:
+                        (
+                            f_static_sig,
+                            f_tensor_entry,
+                            f_graph_entry,
+                            f_static_in,
+                            f_cached_out,
+                            f_is_immut,
+                            f_out_tmpl,
+                            f_static_out,
+                        ) = fast_entry
+                        if (
+                            self.cache.get(f_static_sig) is f_tensor_entry
+                            and f_graph_entry.graph is not None
+                            and not f_graph_entry.inconsistent
+                            and not f_graph_entry.invalid
+                        ):
+                            for arg_pos, static_t in zip(t_idx, f_static_in):
+                                inp = args[arg_pos]
+                                if inp.data_ptr() != static_t.data_ptr():
+                                    if inp.shape == static_t.shape:
+                                        static_t.copy_(inp)
+                                    else:
+                                        static_t[tuple(slice(0, s) for s in inp.shape)].copy_(inp)
+                            f_graph_entry.graph.replay()
+                            if f_is_immut:
+                                return True, f_cached_out
+                            return True, ArgsUtils.replace_static_with_sliced(f_out_tmpl, f_static_out)
+                        self._fast_inline_entries.pop(fast_key, None)
+
             input_obj = {"args": args, "kwargs": kwargs}
 
             input_tensors, input_tensor_names, literals = ArgsUtils.try_fx_extract_core(input_obj)
+            flat_args_ok = input_tensors is not None
             if None in (input_tensors, input_tensor_names, literals):
                 input_tensors, input_tensor_names, literals = ArgsUtils.recursive_extract_core(input_obj)
+                flat_args_ok = False
             input_static_sig, input_dynamic_sig = ArgsUtils.generate_both_signatures_from_tensors(
                 func_name, input_tensors, input_tensor_names, literals
             )
@@ -733,6 +837,32 @@ class CudaGraphMgr:
                     )
                     self.set_graph_inconsistent(input_static_sig, input_dynamic_sig, layer_number)
                     return False, None
+            elif flat_args_ok and not kwargs and all(
+                isinstance(a, torch.Tensor) or a is None or isinstance(a, (int, float, str, bool)) for a in args
+            ):
+                t_idx = tuple(
+                    i for i, a in enumerate(args) if isinstance(a, torch.Tensor) and not isinstance(a, torch.nn.Parameter)
+                )
+                l_idx = tuple(i for i, a in enumerate(args) if isinstance(a, (int, float, str, bool)))
+                self._fast_inline_specs[func_name] = (len(args), t_idx, l_idx)
+                fast_key = (
+                    func_name,
+                    layer_number,
+                    tuple(args[i].shape for i in t_idx),
+                    tuple(args[i].dtype for i in t_idx),
+                    tuple(args[i] for i in l_idx),
+                )
+                is_immut = ArgsUtils.is_immutable_output_template(output_template)
+                self._fast_inline_entries[fast_key] = (
+                    input_static_sig,
+                    static_tensor_entry,
+                    graph_entry,
+                    tuple(static_input_tensors),
+                    output_obj if is_immut else None,
+                    is_immut,
+                    output_template,
+                    static_output_tensors,
+                )
             return True, output_obj
         except KeyError:
             return False, None
@@ -745,7 +875,14 @@ class CudaGraphMgr:
             raise e
 
     @nvtx.instrument_nvtx
-    def run(self, func: Callable, *args, layer_number: Optional[int], **kwargs) -> Union[torch.Tensor, List[torch.Tensor]]:
+    def run(
+        self,
+        func: Callable,
+        *args,
+        layer_number: Optional[int],
+        _sync_ranks: bool = False,
+        **kwargs,
+    ) -> Union[torch.Tensor, List[torch.Tensor]]:
         """Run the function with CUDA Graph optimization if possible."""
 
         # Try inline replay first
@@ -775,7 +912,8 @@ class CudaGraphMgr:
                 static_input_tensors, input_tensors, input_static_sig
             )
 
-        # Warmup run
+        # Warmup run (align distributed ranks first so slow compile ranks finish before collective warmup)
+        _sync_distributed_cudagraph_ranks(_sync_ranks)
         warmup_output_obj = self.warmup_run(func, *args, **kwargs)
 
         # Check input signature consistency after warmup
@@ -810,9 +948,11 @@ class CudaGraphMgr:
                     self.add_template_entry(input_static_sig, input_dynamic_sig, warmup_output_obj)
 
         else:
-            # Create new static tensor entry
+            # Create dedicated static buffers so future graph replays never mutate caller-held step-0 tensors
             output_tensors, _, _ = ArgsUtils.recursive_extract_core(warmup_output_obj, extract_literals=False)
-            self.add_static_entry(input_static_sig, input_tensors, output_tensors)
+            static_in_buffers = [torch.empty_like(t) for t in input_tensors]
+            static_out_buffers = [torch.empty_like(t) for t in output_tensors]
+            self.add_static_entry(input_static_sig, static_in_buffers, static_out_buffers)
             self.add_template_entry(input_static_sig, input_dynamic_sig, warmup_output_obj)
 
         # Capture and cache new CUDA Graph
@@ -822,6 +962,7 @@ class CudaGraphMgr:
             layer_number=layer_number,
             input_static_sig=input_static_sig,
             input_dynamic_sig=input_dynamic_sig,
+            sync_ranks=_sync_ranks,
         )
 
         magi_logger.info(
@@ -891,7 +1032,12 @@ def cuda_graph_enable_if(condition: Callable):
 
 
 @observe_lifecycle("cudagraph_wrap")
-def gen_wrap_func_for_cudagraph(func: Callable, mode_prefix: str, target_prefix=None) -> Callable:
+def gen_wrap_func_for_cudagraph(
+    func: Callable,
+    mode_prefix: str,
+    target_prefix=None,
+    sync_ranks: Optional[bool] = None,
+) -> Callable:
     """
     Wrap the given function for CUDA Graph:
     1. Generate a unique __qualname__ for caching
@@ -903,11 +1049,18 @@ def gen_wrap_func_for_cudagraph(func: Callable, mode_prefix: str, target_prefix=
         wrapped_func_name = f"Athena_CUDAGraph_{mode_prefix}_{func_id}"
     else:  # piecewise
         wrapped_func_name = f"Athena_CUDAGraph_{mode_prefix}_{target_prefix}_{func_id}"
+    resolved_sync_ranks = (mode_prefix == "full") if sync_ranks is None else bool(sync_ranks)
 
     @nvtx.instrument_nvtx
     def wrapped_func(*args, **kwargs):
         layer_number = kwargs.pop("layer_number", None)
-        res = cuda_graph_mgr().run(func, *args, layer_number=layer_number, **kwargs)
+        res = cuda_graph_mgr().run(
+            func,
+            *args,
+            layer_number=layer_number,
+            _sync_ranks=resolved_sync_ranks,
+            **kwargs,
+        )
         return res
 
     func.__qualname__ = wrapped_func_name

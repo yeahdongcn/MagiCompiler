@@ -33,8 +33,9 @@ from torch.testing import assert_close
 from magi_compiler.api import magi_compile, magi_register_custom_op
 from magi_compiler.config import CompileConfig, CompileMode, CudaGraphMode
 from magi_compiler.magi_backend.cuda_graph_mgr import CudaGraphMgr
+from magi_compiler.platforms import current_platform
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+pytestmark = pytest.mark.skipif(not current_platform.is_available(), reason="Accelerator not available")
 
 
 @magi_register_custom_op("athena::my_split_op", infer_output_meta_fn=["x"], is_subgraph_boundary=True)

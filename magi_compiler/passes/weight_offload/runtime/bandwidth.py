@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import torch
 
+from magi_compiler.platforms import current_platform
+
 H2D_PROBE_BYTES = 64 << 20
 
 FALLBACK_H2D_BYTES_PER_NS = 20.0
@@ -38,7 +40,8 @@ H2D_PROBE_ITERATIONS = 20
 def _allocate_probe_buffers() -> tuple[torch.Tensor, torch.Tensor]:
     """Pinned source and device destination with the driver's mapping warmed."""
     host_source = torch.empty(H2D_PROBE_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True)
-    device_destination = torch.empty(H2D_PROBE_BYTES, dtype=torch.uint8, device="cuda")
+    target_device = current_platform.get_torch_device() if current_platform.device_type != "cpu" else "cuda"
+    device_destination = torch.empty(H2D_PROBE_BYTES, dtype=torch.uint8, device=target_device)
     for _ in range(2):
         device_destination.copy_(host_source, non_blocking=True)
     torch.cuda.current_stream().synchronize()
@@ -57,12 +60,21 @@ def _measure_copy_time_ns(host_source: torch.Tensor, device_destination: torch.T
     return start_event.elapsed_time(end_event) * 1e6
 
 
+def _is_accelerator_available() -> bool:
+    """Return active accelerator availability while honouring unit-test monkeypatches of ``torch.cuda.is_available``."""
+    if current_platform.is_cuda():
+        return torch.cuda.is_available()
+    if getattr(torch.cuda.is_available, "__module__", "").startswith("torch"):
+        return current_platform.is_available()
+    return bool(torch.cuda.is_available())
+
+
 def measure_h2d_bandwidth_bytes_per_ns() -> float:
     """Pinned H2D bandwidth in bytes per nanosecond, as this rank sees it alone.
 
     Ranks sharing a host link are not lined up, so the result can exceed the
     contended bandwidth; set ``offload_h2d_bandwidth_gbps`` to pin it."""
-    if not torch.cuda.is_available():
+    if not _is_accelerator_available():
         return FALLBACK_H2D_BYTES_PER_NS
     buffers = _allocate_probe_buffers()
     elapsed_ns = _measure_copy_time_ns(*buffers)

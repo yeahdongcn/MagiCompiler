@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from magi_compiler import magi_compile, magi_register_custom_op
+from magi_compiler import current_platform, magi_compile, magi_register_custom_op
 from magi_compiler.config import OffloadPolicy, get_compile_config
 from tests.model_definition import MLPConfig, RMSNorm
 
@@ -117,7 +117,7 @@ def test_cpu_offload_placement(device, mlp_config):
 
         # 3. Verify devices
         # The standard layer should be on GPU
-        assert model.attention_proj.weight.device.type == "cuda", "Standard layers should move to CUDA"
+        assert model.attention_proj.weight.device.type == current_platform.device_type, "Standard layers should move to CUDA"
 
         # The compiled/offloaded layer should stay on CPU
         assert (
@@ -139,7 +139,7 @@ def test_cpu_offload_manual_move(device, mlp_config):
         # 1. First move (Should trigger offload logic)
         model.cuda()
         assert model.mlp.up_proj.weight.device.type == "cpu"
-        assert model.attention_proj.weight.device.type == "cuda"
+        assert model.attention_proj.weight.device.type == current_platform.device_type
 
         # 2. Check if the internal flag is set (optional debugging check)
         # Note: This relies on the implementation detail _magi_offloaded_once
@@ -240,7 +240,7 @@ def test_cpu_offload_inference(device, mlp_config):
         # 1. First move (Should trigger offload logic)
         model.cuda()
         assert model.mlp.up_proj.weight.device.type == "cpu"
-        assert model.attention_proj.weight.device.type == "cuda"
+        assert model.attention_proj.weight.device.type == current_platform.device_type
 
         with torch.no_grad():
             for num_tokens, hidden_size in test_shapes:
@@ -270,7 +270,7 @@ def test_cpu_offload_heuristic(device, mlp_config):
         model = TransformerWrapper(mlp_config, mlp_cls=OffloadMLP)
         model.cuda()
         assert model.mlp.up_proj.weight.device.type == "cpu"
-        assert model.attention_proj.weight.device.type == "cuda"
+        assert model.attention_proj.weight.device.type == current_platform.device_type
 
         with torch.no_grad():
             for num_tokens, hidden_size in test_shapes:

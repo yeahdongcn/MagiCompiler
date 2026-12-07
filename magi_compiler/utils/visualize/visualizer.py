@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-from typing import Any, Dict, List, Tuple
+from __future__ import annotations
 
-import graphviz
+import os
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+
 import torch
 import torch.fx
+
+if TYPE_CHECKING:
+    import graphviz
 
 from magi_compiler.config import get_compile_config
 from magi_compiler.utils import envs, magi_logger
@@ -182,6 +186,8 @@ def tensor_meta_to_str(tensor_meta: Any) -> str:
 
 
 def create_fx_graph_dot(nodes: list[Dict], edges: list[Dict]) -> graphviz.Digraph:
+    import graphviz
+
     dot = graphviz.Digraph(
         name="fx_graph",
         format="pdf",

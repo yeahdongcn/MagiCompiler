@@ -33,6 +33,7 @@ from torch._inductor.scheduler import (
 )
 from torch.fx.immutable_collections import immutable_list
 
+from magi_compiler.platforms import current_platform
 from magi_compiler.profiling import ProfilingRuntimeEstimator
 from magi_compiler.profiling import runtime_estimator as re_mod
 from magi_compiler.profiling.runtime_estimator import (
@@ -70,7 +71,7 @@ def test_realize_tensor_node_builds_matching_tensor():
     assert isinstance(out, torch.Tensor)
     assert out.shape == (4, 8)
     assert out.dtype == torch.bfloat16
-    assert out.device.type == "cuda"
+    assert out.device.type == current_platform.device_type
 
 
 @requires_cuda
@@ -85,7 +86,7 @@ def test_realize_float8_tensor_does_not_raise():
     assert isinstance(out, torch.Tensor)
     assert out.shape == (4, 8)
     assert out.dtype == torch.float8_e4m3fn
-    assert out.device.type == "cuda"
+    assert out.device.type == current_platform.device_type
     assert torch.isfinite(out.float()).all()
 
 

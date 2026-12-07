@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import os
 import textwrap
-from typing import Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
-import graphviz
 import torch
 import torch.fx as fx
+
+if TYPE_CHECKING:
+    import graphviz
 
 from magi_compiler.config import get_compile_config
 from magi_compiler.utils import envs, magi_logger
@@ -156,6 +160,8 @@ def create_joint_graph_dot(nodes: List[Dict], edges: List[Dict]) -> graphviz.Dig
     - Middle-Right: BWD cluster (bwd ops)
     - Bottom: Tangent inputs + FWD output
     """
+    import graphviz
+
     dot = graphviz.Digraph(
         name="joint_graph",
         format="pdf",

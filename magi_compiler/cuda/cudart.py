@@ -18,6 +18,8 @@ import os
 
 import torch
 
+from magi_compiler.platforms import current_platform
+
 _cudart = None
 
 
@@ -25,11 +27,13 @@ def init_cudart():
     global _cudart
     if _cudart is not None:
         return _cudart
-    candidates = ["libcudart.so", "libcudart.so.11.0", "libcudart.so.12.0, libcudart.so.13"]
+    if not current_platform.is_cuda():
+        return None
+    candidates = ["libcudart.so", "libcudart.so.11.0", "libcudart.so.12.0", "libcudart.so.13"]
     try:
         cuda_path = os.path.dirname(torch.utils.cpp_extension._find_cuda_home())
         candidates.append(os.path.join(cuda_path, "lib64", "libcudart.so"))
-    except:
+    except Exception:
         pass
     for lib in candidates:
         try:
@@ -41,22 +45,21 @@ def init_cudart():
 
 
 def pin_memory_in_place(tensor: torch.Tensor):
-    """
-    Pin memory in-place using cudaHostRegister.
-    """
-    if tensor.is_cuda:
+    """Pin host memory in-place through the active accelerator runtime."""
+    if tensor.device.type != "cpu" or tensor.is_pinned():
         return tensor
+    if not current_platform.is_cuda():
+        return current_platform.pin_memory_in_place(tensor)
+
     cudart = init_cudart()
     if cudart is None:
-        return tensor
+        return current_platform.pin_memory_in_place(tensor)
 
     ptr = tensor.data_ptr()
     size = tensor.numel() * tensor.element_size()
     res = cudart.cudaHostRegister(ctypes.c_void_p(ptr), ctypes.c_size_t(size), 0)
 
     # 0: success, 712: already registered
-    # https://www.autodesk.com/support/technical/article/caas/sfdcarticles/sfdcarticles/GPU-and-CUDA-call-failed-error-messages-with-Arnold-5-3-5-and-Maya-2024.html
     if res == 0 or res == 712:
         return tensor
-    else:
-        raise RuntimeError(f"cudaHostRegister failed with error code {res}")
+    raise RuntimeError(f"cudaHostRegister failed with error code {res}")
